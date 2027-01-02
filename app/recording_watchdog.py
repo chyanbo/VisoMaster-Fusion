@@ -314,6 +314,7 @@ def supervise(
     max_restarts: int = 1000,
     max_stalled_restarts: int = 3,
     resume_on_start: bool = False,
+    confirm_on_start: bool = True,
 ) -> int:
     """Restart failed children only when a recoverable task exists."""
     if max_restarts < 0 or max_stalled_restarts < 0:
@@ -323,7 +324,8 @@ def supervise(
     child_env.pop(MANUAL_RECOVERY_ENV, None)
     if resume_on_start:
         child_env["VISOMASTER_RESUME_RECORDING"] = "1"
-        child_env[MANUAL_RECOVERY_ENV] = "1"
+        if confirm_on_start:
+            child_env[MANUAL_RECOVERY_ENV] = "1"
     restarts = 0
     stalled_restarts = 0
     last_position = None
