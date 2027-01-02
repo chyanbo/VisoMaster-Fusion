@@ -707,6 +707,56 @@ def test_load_job_settings_restores_selected_target_face_safely(monkeypatch):
     face_a.setChecked.assert_called_with(True)
 
 
+@pytest.mark.parametrize(
+    "reads, expected, elapsed",
+    [
+        (list(range(0, 1000, 10)), True, 1000),
+        ([None] * 91, False, 900),
+        ([100] + [None] * 24 + [200] * 19, False, 430),
+        ([100, 100] + [200] * 19, False, 200),
+    ],
+)
+def test_recovery_start_wait_requires_ffmpeg_read_progress(
+    monkeypatch, reads, expected, elapsed
+):
+    import psutil
+    from app.ui.widgets.actions import job_manager_actions as jobs
+
+    clock = 0.0
+
+    def wait(timeout):
+        nonlocal clock
+        clock += timeout
+        return clock >= 1000 and expected
+
+    stream = SimpleNamespace(pid=123, poll=lambda: None)
+    processor = SimpleNamespace(
+        recovery_state={},
+        JOB_START_TIMEOUT=jobs.JobProcessor.JOB_START_TIMEOUT,
+        JOB_HEARTBEAT_WATCHDOG_TIMEOUT=jobs.JobProcessor.JOB_HEARTBEAT_WATCHDOG_TIMEOUT,
+        FFMPEG_START_READ_TIMEOUT=jobs.JobProcessor.FFMPEG_START_READ_TIMEOUT,
+        main_window=SimpleNamespace(
+            video_processor=SimpleNamespace(ffmpeg_input_sp=stream)
+        ),
+        processing_started_event=SimpleNamespace(wait=wait, is_set=lambda: False),
+        cancel_requested_event=threading.Event(),
+    )
+    samples = iter(reads)
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(monotonic=lambda: clock))
+
+    def sample():
+        value = next(samples)
+        if value is None:
+            raise psutil.AccessDenied(stream.pid)
+        return SimpleNamespace(read_bytes=value)
+
+    monkeypatch.setattr(
+        psutil, "Process", lambda pid: SimpleNamespace(io_counters=sample)
+    )
+    assert jobs.JobProcessor._wait_for_processing_start(processor) is expected
+    assert clock == elapsed
+
+
 def test_job_processor_always_emits_done_and_aborts_on_load_error(qapp, tmp_path):
     from types import SimpleNamespace
     from PySide6 import QtWidgets

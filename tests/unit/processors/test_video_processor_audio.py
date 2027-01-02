@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import queue
 import shutil
 import subprocess
@@ -122,8 +123,45 @@ def test_capped_recording_resume_uses_original_sampling_grid(
         np.testing.assert_array_equal(resumed, uninterrupted[boundary - origin :])
 
 
-@pytest.mark.parametrize(("source_rate", "fps"), [("60", 30), ("30000/1001", 17)])
-def test_fast_capped_resume_matches_uninterrupted_output(tmp_path, source_rate, fps):
+def _capped_processor(media, fps):
+    vp = VideoProcessor.__new__(VideoProcessor)
+    vp.fps = fps
+    vp.media_path = str(media)
+    vp.media_capture = MagicMock()
+    vp.media_capture.get.side_effect = {
+        cv2.CAP_PROP_FRAME_WIDTH: 96,
+        cv2.CAP_PROP_FRAME_HEIGHT: 64,
+    }.__getitem__
+    vp.ffmpeg_input_sp = None
+    return vp
+
+
+def _read_tail(vp):
+    try:
+        frames = []
+        while True:
+            ok, frame = vp._read_frame_from_ffmpeg_input_stream()
+            if not ok:
+                return frames
+            frames.append(frame)
+    finally:
+        vp._stop_recording_ffmpeg_input_stream()
+
+
+@pytest.mark.parametrize(
+    ("source_rate", "fps", "video_filter"),
+    [
+        ("60", 30, None),
+        ("60000/1001", 30, None),
+        ("30000/1001", 17, None),
+        ("10", 30, "fps=60"),  # Every output frame is repeated.
+        # Only the newest anchor (7s) shows the scene change.
+        ("60", 30, "drawbox=color=black:t=fill:enable='lt(t,6.5)'"),
+    ],
+)
+def test_fast_capped_resume_matches_uninterrupted_output(
+    tmp_path, source_rate, fps, video_filter
+):
     from app.processors.video_utils.recording_checkpoint import RecordingCheckpoint
 
     if not shutil.which("ffmpeg"):
@@ -138,6 +176,7 @@ def test_fast_capped_resume_matches_uninterrupted_output(tmp_path, source_rate, 
             "lavfi",
             "-i",
             f"testsrc=size=96x64:rate={source_rate}:duration=10",
+            *(["-vf", video_filter] if video_filter else []),
             "-c:v",
             "mpeg4",
             "-g",
@@ -158,45 +197,100 @@ def test_fast_capped_resume_matches_uninterrupted_output(tmp_path, source_rate, 
         [(0, 10 * fps - 1)],
         work_directory=tmp_path / "parts",
     )
-    vp = VideoProcessor.__new__(VideoProcessor)
-    vp.fps = fps
-    vp.media_path = str(media)
-    vp.media_capture = MagicMock()
-    vp.media_capture.get.side_effect = {
-        cv2.CAP_PROP_FRAME_WIDTH: 96,
-        cv2.CAP_PROP_FRAME_HEIGHT: 64,
-    }.__getitem__
-    vp.ffmpeg_input_sp = None
+    vp = _capped_processor(media, fps)
     resume_frame = 7 * fps + 3
 
-    def read_tail():
-        frames = []
-        while True:
-            ok, frame = vp._read_frame_from_ffmpeg_input_stream()
-            if not ok:
-                return frames
-            frames.append(frame)
-
-    try:
+    assert vp._start_recording_ffmpeg_input_stream(0, fps, None, checkpoint_origin=0)
+    full = _read_tail(vp)
+    assert len(full) > resume_frame
+    if video_filter:
+        np.testing.assert_array_equal(full[6 * fps], full[6 * fps + 1])
+    # FFmpeg 7.1 can change the output rate after trimming fractional FPS.
+    if source_rate == "60000/1001":
         assert vp._start_recording_ffmpeg_input_stream(
-            0, fps, None, checkpoint_origin=0
+            resume_frame, fps, None, checkpoint_origin=0
         )
-        full = read_tail()
-        assert len(full) > resume_frame
-        for number in range(0, resume_frame, fps):
-            checkpoint.remember_fps_frame(number, full[number])
-        ok, first = vp._try_fast_capped_resume(checkpoint, resume_frame, None)
-        assert ok
-        np.testing.assert_array_equal([first, *read_tail()], full[resume_frame:])
+        np.testing.assert_array_equal(_read_tail(vp), full[resume_frame:])
+    for number in range(0, resume_frame, fps):
+        checkpoint.remember_fps_frame(number, full[number])
+    if video_filter and video_filter.startswith("drawbox"):
+        assert not checkpoint.fps_grid_anchors(resume_frame - 8, fps)
+        assert checkpoint.fps_grid_anchors(resume_frame, fps)
+    ok, first = vp._try_fast_capped_resume(checkpoint, resume_frame, None)
+    assert ok
+    np.testing.assert_array_equal([first, *_read_tail(vp)], full[resume_frame:])
 
-        checkpoint.remember_fps_frame(7 * fps, np.zeros_like(first))
+    if source_rate == "60" and not video_filter:
+        checkpoint.remember_fps_frame(6 * fps, np.zeros_like(first))
         assert vp._try_fast_capped_resume(checkpoint, resume_frame, None) == (
             False,
             None,
         )
         assert vp.ffmpeg_input_sp is None
-    finally:
-        vp._stop_recording_ffmpeg_input_stream()
+
+
+@pytest.mark.parametrize("shift", [-4, 4, None])
+def test_capped_resume_checks_alignment_and_retries_on_drift(shift):
+    vp = VideoProcessor.__new__(VideoProcessor)
+    vp.fps = 30
+    checkpoint = MagicMock()
+    checkpoint.fps_grid_anchors.return_value = {
+        i: hashlib.sha256(str(i).encode()).hexdigest() for i in (1500, 1530)
+    }
+    seeks = []
+
+    def start(first, *_args, fast_seek_frame, **_kwargs):
+        seeks.append(fast_seek_frame)
+        vp.ffmpeg_input_sp = MagicMock()
+        if shift is None:
+            # Ambiguous on the first attempt, inconsistent on retries.
+            samples = {1501: b"1500", 1532: b"1530"}
+            if len(seeks) == 1:
+                samples.update({1502: b"1500", 1531: b"1530"})
+            frames = (samples.get(i, b"x") for i in range(first, 1590))
+        else:
+            frames = (str(i - shift).encode() for i in range(first, 1590))
+        vp._read_frame_from_ffmpeg_input_stream = lambda: (True, next(frames))
+        return True
+
+    vp._start_recording_ffmpeg_input_stream = start
+    vp._stop_recording_ffmpeg_input_stream = MagicMock()
+    result = vp._try_fast_capped_resume(checkpoint, 1539, None)
+    if shift is None:
+        assert result == (False, None)
+        assert seeks == [1440, 1200, 600]
+        assert vp._stop_recording_ffmpeg_input_stream.call_count == 3
+    else:
+        assert result == (True, b"1539")
+        assert vp._read_frame_from_ffmpeg_input_stream() == (True, b"1540")
+
+
+def test_capped_stream_pads_delayed_video_only_for_default_recordings(tmp_path):
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg is required")
+
+    def ffmpeg(*args):
+        subprocess.run(["ffmpeg", "-v", "error", *args], check=True)
+
+    video, media = tmp_path / "video.mp4", tmp_path / "delayed.mp4"
+    ffmpeg("-f", "lavfi", "-i", "testsrc=size=96x64:rate=60:duration=2", str(video))
+    ffmpeg(
+        *("-itsoffset", "0.5", "-i", str(video)),
+        *("-f", "lavfi", "-i", "sine=duration=2.5"),
+        *("-c:v", "copy", str(media)),
+    )
+    vp = _capped_processor(media, 30)
+
+    def read(checkpoint_origin):
+        assert vp._start_recording_ffmpeg_input_stream(
+            0, 30, None, checkpoint_origin=checkpoint_origin
+        )
+        return _read_tail(vp)
+
+    # Default recordings take audio from 0s, checkpoints from the first video frame.
+    default, checkpointed = read(None), read(0)
+    assert (len(default), len(checkpointed)) == (75, 60)
+    np.testing.assert_array_equal(default[15:], checkpointed)
 
 
 @pytest.mark.parametrize(

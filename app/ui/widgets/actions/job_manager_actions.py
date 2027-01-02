@@ -2783,6 +2783,7 @@ class JobProcessor(QThread):
 
     # --- JobProcessor Timeouts (in seconds) ---
     JOB_START_TIMEOUT = 30  # Max time to wait for the video processor to start
+    FFMPEG_START_READ_TIMEOUT = 180  # Seconds without input progress during recovery
     JOB_HEARTBEAT_WATCHDOG_TIMEOUT = 900  # (15 min - Heartbeat is every 500 frames) Max time between heartbeats before job is considered frozen
     MASTER_ASSETS_LOAD_TIMEOUT = 600  # Max time to load all batch assets (10 minutes)
     JOB_SETTINGS_LOAD_TIMEOUT = (
@@ -3201,6 +3202,50 @@ class JobProcessor(QThread):
             "Recording threads did not stop; cannot safely start the next job."
         )
 
+    def _wait_for_processing_start(self) -> bool:
+        """Count only idle time while FFmpeg replays a capped recording."""
+        if getattr(self, "recovery_state", None) is None:
+            return self.processing_started_event.wait(timeout=self.JOB_START_TIMEOUT)
+
+        import psutil
+
+        # Snapshot validation and timestamp probing precede FFmpeg input.
+        preparation_timeout = max(
+            self.JOB_START_TIMEOUT, self.JOB_HEARTBEAT_WATCHDOG_TIMEOUT
+        )
+        last_progress = time.monotonic()
+        processor = self.main_window.video_processor
+        previous = None
+        last_read = 0
+        while not self.cancel_requested_event.is_set():
+            timeout = preparation_timeout
+            stream = getattr(processor, "ffmpeg_input_sp", None)
+            # Once the first frame is buffered, the pipe may legitimately block
+            # while the encoder starts. Only monitor input while waiting for it.
+            if (
+                stream is not None
+                and getattr(processor, "ffmpeg_input_prefetched_frame", None) is None
+                and stream.poll() is None
+            ):
+                try:
+                    counters = psutil.Process(stream.pid).io_counters()
+                    # Linux read_chars includes cached reads. Windows exposes read_bytes.
+                    read = getattr(counters, "read_chars", counters.read_bytes)
+                except (psutil.Error, OSError, AttributeError):
+                    pass  # Keep the preparation limit if progress is unobservable.
+                else:
+                    timeout = self.FFMPEG_START_READ_TIMEOUT
+                    if stream is not previous or read > last_read:
+                        previous, last_read = stream, read
+                        last_progress = time.monotonic()
+
+            remaining = last_progress + timeout - time.monotonic()
+            if remaining <= 0:
+                return self.processing_started_event.is_set()
+            if self.processing_started_event.wait(timeout=min(10.0, remaining)):
+                return True
+        return False
+
     def _trigger_and_wait_for_processing(self, job_name: str) -> bool:
         """
         Triggers the record button and waits for processing to start and stop.
@@ -3227,14 +3272,7 @@ class JobProcessor(QThread):
             print("[INFO] Cancel requested before processing start wait.")
             return False
 
-        # Recovery preparation hashes the workspace and inspects video timestamps
-        # before the processing-start signal can be emitted.
-        start_timeout = (
-            max(self.JOB_START_TIMEOUT, self.JOB_HEARTBEAT_WATCHDOG_TIMEOUT)
-            if getattr(self, "recovery_state", None) is not None
-            else self.JOB_START_TIMEOUT
-        )
-        if not self.processing_started_event.wait(timeout=start_timeout):
+        if not self._wait_for_processing_start():
             if self.cancel_requested_event.is_set():
                 print("[INFO] Processing start wait interrupted by cancellation.")
                 return False

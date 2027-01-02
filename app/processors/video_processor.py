@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 import os
 import gc
-from functools import partial
+from functools import cache, partial
 import shutil
 import uuid
 from datetime import datetime
@@ -64,6 +64,22 @@ if TYPE_CHECKING:
     from app.processors.video_utils.recording_checkpoint import RecordingCheckpoint
     from app.processors.video_utils.rolling_recording import RollingRecording
     from app.ui.main_ui import MainWindow
+
+
+@cache
+def _passthrough_options() -> tuple[str, str]:
+    """-fps_mode needs FFmpeg 5.1. Older builds only know -vsync."""
+    try:
+        options = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-h", "long"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        options = "-fps_mode"
+    return ("-fps_mode" if "-fps_mode" in options else "-vsync"), "passthrough"
 
 
 class VideoProcessor(QObject):
@@ -2384,24 +2400,70 @@ class VideoProcessor(QObject):
         if not float(self.fps).is_integer() or self.fps <= 0:
             return False, None
         fps = int(self.fps)
-        anchors = checkpoint.fps_grid_anchors(resume_frame, fps)
+        max_radius = 4
+        # Keep the anchors far enough back that the offset is decided before
+        # the stream reaches the frame that will be handed to the feeder.
+        anchors = checkpoint.fps_grid_anchors(resume_frame - 2 * max_radius, fps)
         if not anchors:
-            return False, None
-        first = min(anchors)
-        # An integer-second seek preserves the phase of the original integer FPS grid.
-        seek_frame = max(0, first // fps - 2) * fps
-        if not seek_frame:
-            return False, None
+            # A scene change may only be visible at the newest anchor. Check
+            # exact positions so we never read past the requested frame.
+            max_radius = 0
+            anchors = checkpoint.fps_grid_anchors(resume_frame, fps)
+            if not anchors:
+                return False, None
+        first, second = sorted(anchors)
+        # Finish searching the first signature before the earliest possible
+        # second one.
+        radius = min(max_radius, (second - first - 1) // 2)
         started = time.perf_counter()
+        deadline = started + 20.0  # Shared across all seek attempts.
+        for lead in (2, 10, 30):
+            # Integer-second seeks preserve the phase of the integer FPS grid.
+            seek_frame = (first // fps - lead) * fps
+            if seek_frame <= 0 or time.perf_counter() >= deadline:
+                break
+            print(
+                f"[INFO] Recovery: checking output frames {first}, {second} "
+                f"with {lead}s preroll and +/-{radius} frames.",
+                flush=True,
+            )
+            if not self._start_recording_ffmpeg_input_stream(
+                first - radius,
+                fps,
+                target_height,
+                checkpoint_origin=0,
+                fast_seek_frame=seek_frame,
+            ):
+                break
+            try:
+                frame, offset, reason = self._read_capped_overlap(
+                    anchors, resume_frame, radius, deadline
+                )
+            except TimeoutError:
+                print("[WARN] Recovery: FFmpeg overlap read timed out.", flush=True)
+                break
+            if frame is not None:
+                print(
+                    f"[INFO] Recovery: FPS overlap verified in {time.perf_counter() - started:.2f}s; "
+                    f"offset={offset:+d}, resuming at output frame {resume_frame}.",
+                    flush=True,
+                )
+                return True, frame
+            print(f"[WARN] Recovery: {reason} ({lead}s preroll).", flush=True)
         print(
-            f"[INFO] Recovery: verifying a short overlap before output frame {resume_frame}.",
+            "[WARN] Recovery: short overlap could not be verified; replaying the original FPS grid.",
             flush=True,
         )
-        if not self._start_recording_ffmpeg_input_stream(
-            first, fps, target_height, checkpoint_origin=0, fast_seek_frame=seek_frame
-        ):
-            return False, None
+        return False, None
+
+    def _read_capped_overlap(
+        self, anchors: dict[int, str], resume_frame: int, radius: int, deadline: float
+    ):
+        """Accept a displacement only if both saved frames agree on it."""
+        first, second = sorted(anchors)
         process = self.ffmpeg_input_sp
+        if process is None:
+            return None, None, "FFmpeg input stream unavailable"
         timed_out = threading.Event()
 
         def stop_proof_read():
@@ -2411,39 +2473,65 @@ class VideoProcessor(QObject):
             except OSError:
                 pass
 
-        timer = threading.Timer(20, stop_proof_read)
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            self._stop_recording_ffmpeg_input_stream()
+            raise TimeoutError("FFmpeg overlap read timed out")
+        timer = threading.Timer(remaining, stop_proof_read)
         timer.daemon = True
         timer.start()
         verified = False
+        candidates: list[int] = []
+        confirmed: list[int] = []
+        offset = None
+        reason = "FFmpeg ended before the resume frame"
         try:
-            for index in range(first, resume_frame + 1):
+            for index in range(first - radius, resume_frame + radius + 1):
                 ok, frame = self._read_frame_from_ffmpeg_input_stream()
                 if not ok or frame is None:
                     break
-                if (
-                    index in anchors
-                    and hashlib.sha256(frame).hexdigest() != anchors[index]
-                ):
+                if index <= first + radius:
+                    if hashlib.sha256(frame).hexdigest() == anchors[first]:
+                        candidates.append(index - first)
+                    if index == first + radius and not candidates:
+                        reason = f"no matching signature for frame {first}"
+                        break
+                    continue
+                if offset is None:
+                    shift = index - second
+                    if (
+                        shift in candidates
+                        and hashlib.sha256(frame).hexdigest() == anchors[second]
+                    ):
+                        confirmed.append(shift)
+                    if shift < max(candidates):
+                        continue
+                    # Integer-second seeks normally keep the grid in place, so
+                    # repeated frames do not make a confirmed zero ambiguous.
+                    if 0 in confirmed:
+                        offset = 0
+                    elif len(confirmed) == 1:
+                        offset = confirmed[0]
+                    else:
+                        reason = (
+                            f"ambiguous offset for frames {first}, {second}"
+                            if confirmed
+                            else f"frame {second} did not confirm frame {first}"
+                        )
+                        break
+                if index == resume_frame + offset:
+                    verified = True
                     break
-            else:
-                verified = True
         finally:
             timer.cancel()
             timer.join()
             if not verified or timed_out.is_set():
                 self._stop_recording_ffmpeg_input_stream()
-        if verified and not timed_out.is_set():
-            print(
-                f"[INFO] Recovery: FPS overlap verified in {time.perf_counter() - started:.2f}s; "
-                f"resuming at output frame {resume_frame}.",
-                flush=True,
-            )
-            return True, frame
-        print(
-            "[WARN] Recovery: short overlap could not be verified; replaying the original FPS grid.",
-            flush=True,
-        )
-        return False, None
+        if timed_out.is_set():
+            raise TimeoutError("FFmpeg overlap read timed out")
+        if not verified:
+            return None, None, reason
+        return frame, offset, ""
 
     def _start_recording_ffmpeg_input_stream(
         self,
@@ -2543,6 +2631,11 @@ class VideoProcessor(QObject):
                 "-sn",
                 "-vf",
                 ",".join(vf_filters),
+                # Checkpoint exports trim audio from the first video frame, so
+                # FFmpeg must not pad the start. With trim, FFmpeg 7.1 can also
+                # resample the raw output at 25 fps. Default recordings take
+                # audio from the file start and need the padding.
+                *(_passthrough_options() if checkpoint_origin is not None else ()),
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
